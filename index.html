@@ -1,0 +1,231 @@
+<!doctype html>
+<html lang="sv">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>InsuGraph</title>
+<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><rect width='32' height='32' rx='8' fill='%232a78d6'/><polyline points='5,21 11,14 16,18 22,9 27,13' fill='none' stroke='white' stroke-width='3' stroke-linecap='round' stroke-linejoin='round'/></svg>">
+<style>
+  /* Färger som roller — ljust/mörkt byts på ett ställe. Serier = palettens första tre platser
+     (validerade alla-par), glukos = statusfärger som alltid har etikett bredvid. */
+  :root {
+    color-scheme: light;
+    --page: #f4f4f1; --surface-1: #fcfcfb; --surface-2: #f0efec; --border: rgba(11,11,11,0.08);
+    --text-primary: #0b0b0b; --text-secondary: #52514e; --text-muted: #898781;
+    --grid: #e9e8e2; --axis: #c3c2b7; --track: #e1e0d9;
+    --series-insulin: #2a78d6; --series-carbs: #eb6834; --series-basal: #1baf7a; --series-pumpbg: #6250d6;
+    --status-good: #0ca30c; --status-warning: #fab219; --status-critical: #d03b3b;
+    --good-text: #006300; --warning-text: #8a5a00; --critical-text: #b02a2a;
+    --target-band: rgba(12,163,12,0.07);
+    --accent: #2a78d6;
+    --shadow: 0 1px 2px rgba(11,11,11,0.04), 0 4px 16px rgba(11,11,11,0.04);
+  }
+  @media (prefers-color-scheme: dark) {
+    :root:not([data-theme="light"]) {
+      color-scheme: dark;
+      --page: #0d0d0d; --surface-1: #1a1a19; --surface-2: #232322; --border: rgba(255,255,255,0.08);
+      --text-primary: #f0efec; --text-secondary: #c3c2b7; --text-muted: #898781;
+      --grid: #262624; --axis: #383835; --track: #2c2c2a;
+      --series-insulin: #3987e5; --series-carbs: #d95926; --series-basal: #199e70; --series-pumpbg: #9085e9;
+      --good-text: #0ca30c; --warning-text: #fab219; --critical-text: #e66767;
+      --target-band: rgba(12,163,12,0.11);
+      --accent: #3987e5;
+      --shadow: none;
+    }
+  }
+  :root[data-theme="dark"] {
+    color-scheme: dark;
+    --page: #0d0d0d; --surface-1: #1a1a19; --surface-2: #232322; --border: rgba(255,255,255,0.08);
+    --text-primary: #f0efec; --text-secondary: #c3c2b7; --text-muted: #898781;
+    --grid: #262624; --axis: #383835; --track: #2c2c2a;
+    --series-insulin: #3987e5; --series-carbs: #d95926; --series-basal: #199e70; --series-pumpbg: #9085e9;
+    --good-text: #0ca30c; --warning-text: #fab219; --critical-text: #e66767;
+    --target-band: rgba(12,163,12,0.11);
+    --accent: #3987e5;
+    --shadow: none;
+  }
+
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; background: var(--page); color: var(--text-primary);
+    font: 15px/1.4 system-ui, -apple-system, "Segoe UI", sans-serif;
+    -webkit-font-smoothing: antialiased;
+  }
+  .wrap { max-width: 1100px; margin: 0 auto; padding: 16px 16px 40px; }
+  .card { background: var(--surface-1); border: 1px solid var(--border); border-radius: 16px; padding: 16px; box-shadow: var(--shadow); }
+  button { font: inherit; color: var(--text-primary); cursor: pointer; }
+  .error { color: var(--critical-text); font-size: 13px; margin: 0 0 12px; }
+
+  /* MARK: Header */
+  header { display: flex; align-items: center; gap: 12px; margin: 4px 0 16px; }
+  .brand { display: flex; align-items: center; gap: 10px; font-size: 18px; font-weight: 650; letter-spacing: -0.01em; }
+  .brand-mark { width: 28px; height: 28px; border-radius: 8px; background: var(--accent); display: grid; place-items: center; }
+  .live { margin-left: auto; display: flex; align-items: center; gap: 6px; font-size: 12px; color: var(--text-muted); }
+  .live-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--text-muted); }
+  .live[data-state="ok"] .live-dot { background: var(--status-good); }
+  .live[data-state="error"] .live-dot { background: var(--status-critical); }
+  .icon-btn { width: 34px; height: 34px; display: grid; place-items: center; border-radius: 10px; border: 1px solid var(--border); background: var(--surface-1); color: var(--text-secondary); }
+  .icon-btn:hover { color: var(--text-primary); background: var(--surface-2); }
+
+  /* MARK: Hero — aktuellt värde */
+  .hero { display: flex; align-items: center; gap: 20px; flex-wrap: wrap; margin-bottom: 12px; padding: 18px 20px; }
+  .hero-reading { display: flex; align-items: baseline; gap: 10px; }
+  .hero-value { font-size: 60px; font-weight: 700; line-height: 1; letter-spacing: -0.02em; }
+  .hero-value[data-status="good"] { color: var(--status-good); }
+  .hero-value[data-status="warning"] { color: var(--status-warning); }
+  .hero-value[data-status="critical"] { color: var(--status-critical); }
+  .hero-arrow { font-size: 34px; color: var(--text-secondary); }
+  .hero-unit { font-size: 14px; color: var(--text-muted); }
+  .hero-side { display: flex; flex-direction: column; gap: 6px; }
+  .pill { display: inline-flex; align-items: center; gap: 6px; align-self: flex-start; font-size: 13px; font-weight: 600; padding: 3px 10px; border-radius: 999px; background: var(--surface-2); }
+  .pill[data-status="good"] { color: var(--good-text); }
+  .pill[data-status="warning"] { color: var(--warning-text); }
+  .pill[data-status="critical"] { color: var(--critical-text); }
+  /* IOB/COB/basal till höger i samma kort — kolumner åtskilda av hårlinjer */
+  .hero-stats { margin-left: auto; display: flex; flex-direction: column; align-items: flex-end; gap: 6px; }
+  .hero-metrics { display: flex; }
+  .metric { padding: 0 18px; border-left: 1px solid var(--grid); }
+  .metric:first-child { border-left: 0; }
+  .metric:last-child { padding-right: 0; }
+  .metric-value { font-size: 24px; font-weight: 650; letter-spacing: -0.01em; margin-top: 2px; }
+  .meta { font-size: 13px; color: var(--text-muted); }
+  .meta b { color: var(--text-secondary); font-weight: 600; }
+  .meta.is-stale, .meta.is-stale b { color: var(--critical-text); }
+
+  /* MARK: Chart card */
+  .toolbar { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; margin-bottom: 6px; }
+  .segmented { display: inline-flex; padding: 3px; gap: 2px; border-radius: 10px; background: var(--surface-2); }
+  .segmented button { border: 0; background: transparent; padding: 5px 12px; border-radius: 8px; font-size: 13px; font-weight: 500; color: var(--text-secondary); }
+  .segmented button:hover { color: var(--text-primary); }
+  .segmented button[aria-pressed="true"] { background: var(--surface-1); color: var(--text-primary); box-shadow: 0 1px 3px rgba(0,0,0,0.12); }
+  .hint { font-size: 12px; color: var(--text-muted); margin-left: auto; }
+  /* Vertikala drag på pekskärm scrollar sidan; sidledes drag panorerar grafen */
+  #chart { width: 100%; touch-action: pan-y; }
+
+  details { margin-top: 10px; border-top: 1px solid var(--grid); padding-top: 10px; }
+  summary { cursor: pointer; font-size: 13px; color: var(--text-secondary); }
+  .table-wrap { max-height: 360px; overflow: auto; margin-top: 8px; }
+  table { width: 100%; border-collapse: collapse; font-size: 13px; font-variant-numeric: tabular-nums; }
+  th, td { text-align: left; padding: 5px 8px; border-bottom: 1px solid var(--grid); }
+  th { color: var(--text-secondary); font-weight: 500; position: sticky; top: 0; background: var(--surface-1); }
+
+  /* MARK: Statistikrutor */
+  .overview { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 12px; margin-top: 12px; }
+  .tile { display: flex; flex-direction: column; gap: 4px; }
+  .tile-label { display: flex; align-items: center; gap: 6px; font-size: 12px; font-weight: 500; color: var(--text-secondary); }
+  .swatch { width: 8px; height: 8px; border-radius: 2px; }
+  .tile-value { font-size: 26px; font-weight: 650; letter-spacing: -0.01em; }
+  .tile-unit { font-size: 13px; font-weight: 400; color: var(--text-muted); margin-left: 3px; }
+  .tile-sub { font-size: 11px; color: var(--text-muted); margin-top: auto; }
+  .bar { height: 6px; border-radius: 999px; background: var(--track); overflow: hidden; margin: 2px 0; }
+  .bar > span { display: block; height: 100%; width: 0; border-radius: 999px; background: var(--accent); }
+  .bar[data-status="good"] > span { background: var(--status-good); }
+  .bar[data-status="warning"] > span { background: var(--status-warning); }
+  .bar[data-status="critical"] > span { background: var(--status-critical); }
+
+  /* MARK: Inställningar */
+  #settings { max-width: 440px; margin: 48px auto; padding: 24px; }
+  #settings h2 { margin: 0 0 4px; font-size: 18px; }
+  #settings .lead { margin: 0 0 8px; font-size: 13px; color: var(--text-secondary); }
+  label { display: block; font-size: 13px; font-weight: 500; color: var(--text-secondary); margin: 14px 0 5px; }
+  input { width: 100%; font: inherit; padding: 9px 11px; border-radius: 10px; border: 1px solid var(--border); background: var(--page); color: var(--text-primary); }
+  input:focus { outline: 2px solid var(--accent); outline-offset: -1px; }
+  .row { display: flex; gap: 8px; margin-top: 18px; }
+  .btn { padding: 8px 14px; border-radius: 10px; border: 1px solid var(--border); background: transparent; font-size: 14px; }
+  .btn.primary { background: var(--accent); border-color: var(--accent); color: #fff; font-weight: 600; }
+  .note { font-size: 12px; color: var(--text-muted); margin: 14px 0 0; }
+
+  @media (max-width: 600px) {
+    .overview { grid-template-columns: repeat(3, 1fr); gap: 8px; }
+    .tile { padding: 12px; }
+    .tile-value { font-size: 21px; }
+    .hint { display: none; }
+    .hero-value { font-size: 52px; }
+    .hero-stats { margin-left: 0; width: 100%; align-items: stretch; border-top: 1px solid var(--grid); padding-top: 12px; }
+    .hero-metrics { justify-content: space-between; }
+    .metric { padding: 0 8px; }
+    .metric:first-child { padding-left: 0; }
+    .metric-value { font-size: 21px; }
+    .live-text { display: none; }
+  }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <div class="brand">
+      <span class="brand-mark" aria-hidden="true"><svg width="18" height="18" viewBox="0 0 32 32"><polyline points="4,22 11,13 16,18 22,8 28,13" fill="none" stroke="#fff" stroke-width="3.5" stroke-linecap="round" stroke-linejoin="round"/></svg></span>
+      InsuGraph
+    </div>
+    <div id="live" class="live" data-state="idle"><span class="live-dot"></span><span id="live-text" class="live-text"></span></div>
+    <button id="open-settings" class="icon-btn" type="button" aria-label="Inställningar" title="Inställningar">
+      <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/></svg>
+    </button>
+  </header>
+
+  <form id="settings" class="card" hidden>
+    <h2>Anslut till Nightscout</h2>
+    <p class="lead">InsuGraph läser direkt från din Nightscout-sida.</p>
+    <label for="cfg-url">Nightscout-adress</label>
+    <input id="cfg-url" type="url" placeholder="https://din-sida.nightscoutpro.com" required autocomplete="url">
+    <label for="cfg-token">Åtkomsttoken (läsbehörighet)</label>
+    <input id="cfg-token" type="password" required autocomplete="off">
+    <p id="cfg-error" class="error"></p>
+    <div class="row">
+      <button class="btn primary" type="submit">Anslut</button>
+      <button id="forget" class="btn" type="button">Glöm uppgifter</button>
+    </div>
+    <p class="note">Uppgifterna sparas bara i den här webbläsaren — aldrig i sidans kod. Använd en token med rollen <i>readable</i>, inte API-hemligheten.</p>
+  </form>
+
+  <main id="main" hidden>
+    <p id="error" class="error" hidden></p>
+
+    <section class="card hero">
+      <div class="hero-reading">
+        <span id="bg-value" class="hero-value">–</span>
+        <span id="bg-arrow" class="hero-arrow"></span>
+        <span id="bg-unit" class="hero-unit"></span>
+      </div>
+      <div class="hero-side">
+        <span id="bg-status" class="pill"></span>
+        <div id="bg-meta" class="meta"></div>
+      </div>
+      <div class="hero-stats">
+        <div class="hero-metrics">
+          <div class="metric"><div class="tile-label"><span class="swatch" style="background:var(--series-insulin)"></span>Aktivt insulin</div><div id="iob-value" class="metric-value">–</div></div>
+          <div class="metric"><div class="tile-label"><span class="swatch" style="background:var(--series-carbs)"></span>Kolhydrater</div><div id="cob-value" class="metric-value">–</div></div>
+          <div class="metric"><div class="tile-label"><span class="swatch" style="background:var(--series-basal)"></span>Basal</div><div id="basal-value" class="metric-value">–</div></div>
+        </div>
+        <div id="pump-sync" class="tile-sub"></div>
+      </div>
+    </section>
+
+    <section class="card">
+      <div class="toolbar">
+        <div id="ranges" class="segmented" role="group" aria-label="Tidsintervall"></div>
+        <span class="hint">Svep i sidled eller dra i grafen — upp till 3 dygn bakåt</span>
+      </div>
+      <div id="chart"></div>
+      <details id="table-view">
+        <summary>Visa som tabell (senaste 24h)</summary>
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>Tid</th><th>Glukos (<span id="table-unit"></span>)</th><th>Status</th><th>Händelse</th></tr></thead>
+            <tbody id="table-body"></tbody>
+          </table>
+        </div>
+      </details>
+    </section>
+
+    <section class="overview">
+      <div class="card tile"><div class="tile-label">Tid i mål 24h</div><div id="tir-value" class="tile-value">–</div><div id="tir-bar" class="bar"><span></span></div><div id="tir-sub" class="tile-sub"></div></div>
+      <div class="card tile"><div class="tile-label">Nål</div><div id="site-value" class="tile-value">–</div><div id="site-bar" class="bar"><span></span></div><div id="site-sub" class="tile-sub"></div></div>
+      <div class="card tile"><div class="tile-label">Sensor</div><div id="sensor-value" class="tile-value">–</div><div id="sensor-bar" class="bar"><span></span></div><div id="sensor-sub" class="tile-sub"></div></div>
+    </section>
+  </main>
+</div>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/echarts/5.5.1/echarts.min.js"></script>
+<script type="module" src="app.js"></script>
+</body>
+</html>
