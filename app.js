@@ -269,7 +269,7 @@ function setLifetimeTile(id, since, days) {
 const CHART = { top: 34, height: 420 };
 // Pekskärm utan hovring (telefon/surfplatta) — tooltip bara vid tryck, aldrig vid scroll
 const IS_TOUCH = matchMedia("(hover: none)").matches;
-const CHART_HEIGHT = CHART.top + 22 + CHART.height + 30; // + ev. legendrad + x-axeletiketter
+const CHART_HEIGHT = CHART.top + 40 + CHART.height + 30; // + ev. legendrad + x-axeletiketter
 
 function renderChart() {
   if (!state.entries.length) return;
@@ -306,7 +306,7 @@ function renderChart() {
   const carbsAxisMin = -carbsMax * (alignY - yMin) / (yMax - alignY);
   // Smal skärm: teckenförklaringen på egen rad under rubriken
   const isNarrow = chart.getWidth() < 640;
-  const gridTop = isNarrow ? CHART.top + 22 : CHART.top;
+  const gridTop = isNarrow ? CHART.top + 40 : CHART.top; // legenden kan bli två rader
   // Etiketter bara på halva och max (appens insulinAxisValues/carbsAxisValues)
   const bandAxis = (min, max, top, color, unit) => ({
     type: "value", position: "left", min, max, splitLine: { show: false }, axisLine: { show: false }, axisTick: { show: false },
@@ -337,9 +337,11 @@ function renderChart() {
     legend: {
       data: ["Aktivt insulin", "Bolus", "Basal", "Kolhydrater kvar", "Måltid", "Pump-BG"], top: isNarrow ? 24 : 4,
       ...(isNarrow ? { left: 0 } : { right: 8 }),
-      itemWidth: 12, itemHeight: 8, itemGap: 12, textStyle: { color: c.text, fontSize: 11 },
+      itemWidth: isNarrow ? 10 : 12, itemHeight: 8, itemGap: isNarrow ? 8 : 12, textStyle: { color: c.text, fontSize: isNarrow ? 10 : 11 },
     },
-    grid: { left: 44, right: 40, top: gridTop, height: CHART.height },
+    // Smal skärm: snäva marginaler — axeletiketterna är korta ("76 g", "2.5 E", "16")
+    grid: isNarrow ? { left: 32, right: 22, top: gridTop, height: CHART.height }
+                   : { left: 44, right: 40, top: gridTop, height: CHART.height },
     xAxis: {
       type: "time", min: xMin, max: xMax,
       axisLine: { lineStyle: { color: c.axis } }, axisTick: { show: false },

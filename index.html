@@ -90,12 +90,13 @@
   .pill[data-status="warning"] { color: var(--warning-text); }
   .pill[data-status="critical"] { color: var(--critical-text); }
   /* IOB/COB/basal till höger i samma kort — kolumner åtskilda av hårlinjer */
-  .hero-stats { margin-left: auto; display: flex; flex-direction: column; align-items: flex-end; gap: 6px; }
-  .hero-metrics { display: flex; }
-  .metric { padding: 0 18px; border-left: 1px solid var(--grid); }
-  .metric:first-child { border-left: 0; }
-  .metric:last-child { padding-right: 0; }
-  .metric-value { font-size: 24px; font-weight: 650; letter-spacing: -0.01em; margin-top: 2px; }
+  /* IOB/COB/basal staplade på höjden till höger: etikett vänster, värde höger, hårlinje emellan */
+  .hero-stats { margin-left: auto; display: flex; flex-direction: column; gap: 4px; min-width: 200px; }
+  .hero-metrics { display: flex; flex-direction: column; }
+  .metric { display: flex; align-items: baseline; justify-content: space-between; gap: 16px; padding: 4px 0; border-top: 1px solid var(--grid); }
+  .metric:first-child { border-top: 0; padding-top: 0; }
+  .metric-value { font-size: 19px; font-weight: 650; letter-spacing: -0.01em; white-space: nowrap; }
+  #pump-sync { text-align: right; }
   .meta { font-size: 13px; color: var(--text-muted); }
   .meta b { color: var(--text-secondary); font-weight: 600; }
   .meta.is-stale, .meta.is-stale b { color: var(--critical-text); }
@@ -120,7 +121,7 @@
   /* MARK: Statistikrutor */
   .overview { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 12px; margin-top: 12px; }
   .tile { display: flex; flex-direction: column; gap: 4px; }
-  .tile-label { display: flex; align-items: center; gap: 6px; font-size: 12px; font-weight: 500; color: var(--text-secondary); }
+  .tile-label { display: flex; white-space: nowrap; align-items: center; gap: 6px; font-size: 12px; font-weight: 500; color: var(--text-secondary); }
   .swatch { width: 8px; height: 8px; border-radius: 2px; }
   .tile-value { font-size: 26px; font-weight: 650; letter-spacing: -0.01em; }
   .tile-unit { font-size: 13px; font-weight: 400; color: var(--text-muted); margin-left: 3px; }
@@ -148,12 +149,19 @@
     .tile { padding: 12px; }
     .tile-value { font-size: 21px; }
     .hint { display: none; }
-    .hero-value { font-size: 52px; }
-    .hero-stats { margin-left: 0; width: 100%; align-items: stretch; border-top: 1px solid var(--grid); padding-top: 12px; }
-    .hero-metrics { justify-content: space-between; }
-    .metric { padding: 0 8px; }
-    .metric:first-child { padding-left: 0; }
-    .metric-value { font-size: 21px; }
+    /* Glukosvärde + status till vänster, de tre värdena i en kolumn till höger */
+    .hero { display: grid; grid-template-columns: 1fr auto; grid-template-areas: "reading stats" "side stats"; gap: 6px 14px; padding: 14px; }
+    .hero-reading { grid-area: reading; gap: 6px; }
+    .hero-side { grid-area: side; }
+    .hero-stats { grid-area: stats; min-width: 0; align-self: center; }
+    .hero-value { font-size: 44px; }
+    .hero-arrow { font-size: 26px; }
+    .hero-unit { display: none; }
+    .metric { gap: 10px; }
+    .metric-value { font-size: 16px; }
+    .meta { font-size: 12px; }
+    /* Mindre luft kring grafen — axlarnas plats räknas i stället fram av grafen */
+    .chart-card { padding: 10px 6px; }
     .live-text { display: none; }
   }
 </style>
@@ -209,7 +217,7 @@
       </div>
     </section>
 
-    <section class="card">
+    <section class="card chart-card">
       <div class="toolbar">
         <div id="ranges" class="segmented" role="group" aria-label="Tidsintervall"></div>
         <span class="hint">Svep i sidled eller dra i grafen — upp till 3 dygn bakåt</span>
