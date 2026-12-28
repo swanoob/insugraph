@@ -267,6 +267,8 @@ function setLifetimeTile(id, since, days) {
 // bandet upp till 4 mmol/L (72 mg/dL), kolhydrater bandet därovan upp till toppen. Banden har
 // egna y-axlar till vänster (glukos till höger) med etiketter bara på halva och max — som appen.
 const CHART = { top: 34, height: 420 };
+// Pekskärm utan hovring (telefon/surfplatta) — tooltip bara vid tryck, aldrig vid scroll
+const IS_TOUCH = matchMedia("(hover: none)").matches;
 const CHART_HEIGHT = CHART.top + 22 + CHART.height + 30; // + ev. legendrad + x-axeletiketter
 
 function renderChart() {
@@ -353,7 +355,7 @@ function renderChart() {
       bandAxis(carbsAxisMin, carbsMax, carbsMax, c.carbs, "g"),
     ],
     tooltip: {
-      trigger: "axis", axisPointer: { type: "line", lineStyle: { color: c.axis } }, backgroundColor: c.surface, borderColor: c.grid,
+      trigger: "axis", triggerOn: IS_TOUCH ? "none" : "mousemove|click", axisPointer: { type: "line", lineStyle: { color: c.axis } }, backgroundColor: c.surface, borderColor: c.grid,
       textStyle: { color: cssVar("--text-primary"), fontSize: 12 },
       formatter: (ps) => {
         const t = fmtDateTime(ps[0].value[0]);
@@ -431,6 +433,30 @@ function onWheel(ev) {
   chart.dispatchAction({ type: "dataZoom", dataZoomIndex: 0, startValue: start, endValue: start + span });
 }
 
+// Tryck utan att röra fingret (< 10 px) visar tooltip där man tryckte; all rörelse,
+// avbruten gest (webbläsaren tog över för scroll) eller sidscroll döljer den.
+function setupTouchTooltip() {
+  const el = $("chart");
+  let start = null;
+  const hide = () => chart.dispatchAction({ type: "hideTip" });
+  el.addEventListener("pointerdown", (ev) => {
+    if (ev.pointerType !== "touch") return;
+    start = { x: ev.clientX, y: ev.clientY };
+    hide();
+  });
+  el.addEventListener("pointermove", (ev) => {
+    if (start && Math.hypot(ev.clientX - start.x, ev.clientY - start.y) > 10) { start = null; hide(); }
+  });
+  el.addEventListener("pointercancel", () => { start = null; hide(); });
+  el.addEventListener("pointerup", (ev) => {
+    if (!start) return;
+    start = null;
+    const r = el.getBoundingClientRect();
+    chart.dispatchAction({ type: "showTip", x: ev.clientX - r.left, y: ev.clientY - r.top });
+  });
+  window.addEventListener("scroll", hide, { passive: true });
+}
+
 function setRange(hours) {
   view.rangeHours = hours;
   view.isLive = true;
@@ -447,6 +473,7 @@ function start() {
     chart = echarts.init($("chart"), null, { renderer: "canvas" });
     $("chart").addEventListener("wheel", onWheel, { passive: false, capture: true });
     // Scrollar man bort från nyaste värdet slutar fönstret följa med; tillbaka till slutet = live igen
+    if (IS_TOUCH) setupTouchTooltip();
     chart.on("datazoom", () => {
       const z = chart.getOption().dataZoom[0], xMax = chart.getOption().xAxis[0].max;
       view.isLive = z.endValue >= xMax - 2 * 60_000;
