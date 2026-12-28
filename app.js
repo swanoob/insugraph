@@ -512,4 +512,7 @@ window.addEventListener("resize", () => chart?.resize());
 matchMedia("(prefers-color-scheme: dark)").addEventListener("change", () => renderChart());
 setInterval(renderTiles, 30_000); // "x min sedan" räknas upp mellan pollningarna
 
+// Service worker krävs för "Installera app" i Chrome på Android (cachar inget, se sw.js)
+if ("serviceWorker" in navigator) navigator.serviceWorker.register("sw.js").catch((err) => console.error(err));
+
 config ? start() : showSettings();
