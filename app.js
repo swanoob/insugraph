@@ -374,6 +374,8 @@ function nowOption() {
 
 // MARK: - Chart: Analys
 
+const LINE_ICON = "path://M0 0h14v2h-14z", DASH_ICON = "path://M0 0h6v2h-6zM8 0h6v2h-6z";
+
 function analysisOption() {
   const c = palette();
   const { derived: d } = state;
@@ -425,7 +427,10 @@ function analysisOption() {
   return {
     title: { text: `Glukos (${unitLabel()})`, left: 4, top: 4, textStyle: { fontSize: 12, fontWeight: 500, color: c.text } },
     legend: {
-      data: ["Aktivt insulin", "Bolus", "Basal", ...(isCOBShown ? ["Kolhydrater kvar"] : []), "Måltid", "Pump-BG"], top: isNarrow ? 24 : 4,
+      // Symbolen ser ut som det som ritas: streck för linjer, ruta för staplar, romb för pump-BG
+      data: [{ name: "Aktivt insulin", icon: LINE_ICON }, "Bolus", { name: "Basal", icon: LINE_ICON },
+        ...(isCOBShown ? [{ name: "Kolhydrater kvar", icon: DASH_ICON }] : []), "Måltid", "Pump-BG"],
+      top: isNarrow ? 24 : 4,
       ...(isNarrow ? { left: 0 } : { right: 8 }),
       itemWidth: isNarrow ? 10 : 12, itemHeight: 8, itemGap: isNarrow ? 8 : 12, textStyle: { color: c.text, fontSize: isNarrow ? 10 : 11 },
     },
@@ -455,7 +460,9 @@ function analysisOption() {
       bars("Måltid", carbs, c.carbs, 2, { labelLayout: { hideOverlap: true },
         label: { show: true, position: "top", color: c.text, fontSize: 10, formatter: (p) => `${Math.round(p.value[1])} g` } }),
       {
-        name: "Glukos", type: "scatter", yAxisIndex: 0, symbolSize: 6, z: 3,
+        // Grå linje genom de statusfärgade punkterna, som appen
+        name: "Glukos", type: "line", smooth: true, yAxisIndex: 0, z: 3,
+        symbol: "circle", symbolSize: 6, showAllSymbol: true, lineStyle: { width: 1.5, color: c.muted, opacity: 0.7 },
         data: [...state.entries].reverse().map((e) => ({ value: [e.date, toUnit(e.sgv)], itemStyle: { color: statusColor(e.sgv) } })),
         markArea: { silent: true, itemStyle: { color: c.band }, data: [[{ yAxis: toUnit(S.lowMgdl()) }, { yAxis: toUnit(S.highMgdl()) }]] },
       },
