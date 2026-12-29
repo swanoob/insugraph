@@ -4,3 +4,9 @@
 self.addEventListener("install", () => self.skipWaiting());
 self.addEventListener("activate", (event) => event.waitUntil(self.clients.claim()));
 self.addEventListener("fetch", (event) => event.respondWith(fetch(event.request)));
+// Tryck på en larm-/påminnelsenotis → visa sidan
+self.addEventListener("notificationclick", (event) => {
+  event.notification.close();
+  event.waitUntil(self.clients.matchAll({ type: "window" })
+    .then((pages) => (pages.length ? pages[0].focus() : self.clients.openWindow("./"))));
+});

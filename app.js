@@ -1,6 +1,9 @@
 // app.js — hämtning från Nightscout + rendering. Samma dataflöde som iOS-appen:
 // 3 dygn första gången, sedan inkrementellt; behandlingar senaste 3h hämtas om varje gång.
 import * as C from "./calc.js";
+import * as S from "./settings.js";
+import * as Dexcom from "./dexcom.js";
+import { setupAlarms, checkAlarm, checkReminders, requestPermission } from "./alarms.js";
 
 const H = 3_600_000;
 const HISTORY = 3 * 24 * H;          // grafen kan scrollas 3 dygn bakåt
@@ -8,38 +11,31 @@ const TX_WINDOW = HISTORY + 8 * H;   // + max DIA så de äldsta IOB-punkterna b
 const TX_REFETCH = 3 * H;            // Tandem/Control-IQ synkar sent
 const POLL_MS = 60_000;
 const RANGES = [1, 3, 6, 12, 24];
-const STORE_KEY = "t1d-web-config";
-// Livslängd för nål/sensor — appens standardvärden
-const SITE_DAYS = 3, SENSOR_DAYS = 10;
 
 // MARK: - Local State
 
 const state = {
   entries: [], treatments: [],
   profile: { basal: [], dia: 4, carbsHr: 20 },
-  units: "mmol", lowMgdl: 70, highMgdl: 180,
   sensorStart: null, siteChange: null,
   isEntriesLoaded: false, isTreatmentsLoaded: false, lastEntryDate: null,
   derived: { basal: [], iob: [], cob: [], forecast: [], pumpSync: null },
 };
-const view = { rangeHours: 6, isLive: true };
-let config = loadConfig();
-let chart, pollTimer;
+// En post per graf — skapas först när vyn visas (ECharts behöver en synlig yta)
+const charts = {
+  now: { id: "now-chart", chart: null, isLive: true, rangeHours: 1.5, option: () => nowOption() },
+  analysis: { id: "chart", chart: null, isLive: true, rangeHours: 3, option: () => analysisOption() },
+};
+const VIEWS = { "#nu": "now", "#analys": "analysis", "#installningar": "settings" };
+let currentView = null;
+let pollTimer;
+let generation = 0; // ökas när uppgifterna byts — svar från pågående hämtningar kastas då
 
 const $ = (id) => document.getElementById(id);
 
-// MARK: - Config
-
-function loadConfig() {
-  try { return JSON.parse(localStorage.getItem(STORE_KEY)) ?? null; } catch { return null; }
-}
-function saveConfig(c) {
-  try { c ? localStorage.setItem(STORE_KEY, JSON.stringify(c)) : localStorage.removeItem(STORE_KEY); } catch {}
-}
-
 // MARK: - Fetch Helpers
 
-async function api(path, params = {}) {
+async function api(path, params = {}, config = S.config) {
   const url = new URL(config.url.replace(/\/+$/, "") + path);
   for (const [k, v] of Object.entries(params)) url.searchParams.set(k, v);
   url.searchParams.set("token", config.token);
@@ -85,13 +81,14 @@ async function fetchProfile() {
     dia: +store.dia > 0 ? +store.dia : 4,
     carbsHr: +store.carbs_hr > 0 ? +store.carbs_hr : 20,
   };
+  S.setProfileCarbsHr(state.profile.carbsHr);
 }
 
 async function fetchStatus() {
   const s = (await api("/api/v1/status.json")).settings ?? {};
-  state.units = /mmol/i.test(s.units ?? "") ? "mmol" : "mgdl";
-  state.lowMgdl = s.thresholds?.bgTargetBottom ?? 70;
-  state.highMgdl = s.thresholds?.bgTargetTop ?? 180;
+  const { bgTargetBottom: low, bgTargetTop: high } = s.thresholds ?? {};
+  // Gäller tills användaren ändrar själv i Inställningar
+  S.setDefaults({ useMMOL: /mmol/i.test(s.units ?? ""), ...(low && { low: low / 18 }), ...(high && { high: high / 18 }) });
 }
 
 async function fetchSensorAndSite() {
@@ -109,38 +106,56 @@ async function fetchSensorAndSite() {
 // MARK: - Poll
 
 async function poll() {
-  try {
-    const now = Date.now();
-    if (!state.isEntriesLoaded) await fetchStatus();
+  const run = generation, isStale = () => run !== generation;
+  const now = Date.now(), errors = [];
+  if (!S.isConfigured()) return;
 
-    // Entries: hela fönstret första gången, sedan från senaste värdet (1h överlapp — dedup städar)
-    const since = state.isEntriesLoaded ? (state.entries[0]?.date ?? now) - H : now - HISTORY;
-    const fresh = await fetchEntries(since);
-    state.entries = C.deduplicated([...fresh, ...state.entries]).filter((e) => e.date >= now - HISTORY);
-    state.isEntriesLoaded = true;
+  // Dexcom ger snabba aktuella värden, Nightscout hela historiken. Felar den ena används den andra.
+  const [dex, ns] = await Promise.allSettled([
+    S.hasDexcom() ? Dexcom.fetchEntries(S.config.dexUser, S.config.dexPass) : [],
+    S.hasNightscout() ? fetchNightscoutEntries(now) : [],
+  ]);
+  if (isStale()) return;
+  for (const result of [dex, ns]) if (result.status === "rejected") errors.push(result.reason);
+  if (S.hasNightscout() && ns.status === "fulfilled") state.isEntriesLoaded = true;
+  state.entries = C.deduplicated([...(dex.value ?? []), ...(ns.value ?? []), ...state.entries]).filter((e) => e.date >= now - HISTORY);
+  state.derived.forecast = C.ar2Forecast(state.entries);
+  render(); // glukosvärdena direkt — insulin och kolhydrater fylls på nedan
+  checkAlarm(state.entries);
 
-    // Behandlingar/profil bara när ett nytt CGM-värde kommit (som appen)
-    const newest = state.entries[0]?.date ?? null;
-    if (newest !== state.lastEntryDate) {
-      state.lastEntryDate = newest;
+  // Behandlingar/profil bara när ett nytt CGM-värde kommit (som appen)
+  const newest = state.entries[0]?.date ?? null;
+  if (S.hasNightscout() && newest !== state.lastEntryDate) {
+    try {
       const txSince = now - (state.isTreatmentsLoaded ? TX_REFETCH : TX_WINDOW);
       const [freshTx] = await Promise.all([fetchTreatments(txSince), fetchProfile(), fetchSensorAndSite()]);
+      if (isStale()) return;
       // Nyhämtat är facit för [txSince, nu]; släng gammalt i spannet och allt äldre än fönstret
       state.treatments = state.treatments
         .filter((t) => { const d = C.txDate(t); return d >= now - TX_WINDOW && d < txSince; })
         .concat(freshTx.filter((t) => isFinite(C.txDate(t))));
       state.isTreatmentsLoaded = true;
+      state.lastEntryDate = newest; // först när allt lyckats, annars försöker nästa hämtning igen
       computeDerived(now);
-    }
-    $("error").hidden = true;
-    setLive("ok", `Uppdaterad ${fmtTime(Date.now())}`);
-    render();
-  } catch (err) {
-    console.error(err);
-    $("error").textContent = `Kunde inte hämta från Nightscout: ${err.message}`;
-    $("error").hidden = false;
-    setLive("error", "Fel vid hämtning");
+      render();
+    } catch (err) { errors.push(err); }
   }
+  if (isStale()) return;
+  checkReminders(state);
+  errors.forEach((err) => console.error(err));
+  showError(errors.length ? `Kunde inte hämta: ${errors.map((err) => err.message).join(" · ")}` : "");
+  setLive(errors.length ? "error" : "ok", errors.length ? "Fel vid hämtning" : `Uppdaterad ${fmtTime(Date.now())}`);
+}
+
+// Entries: hela fönstret första gången, sedan från senaste värdet (1h överlapp — dedup städar)
+async function fetchNightscoutEntries(now) {
+  if (!state.isEntriesLoaded) await fetchStatus();
+  return fetchEntries(state.isEntriesLoaded ? (state.entries[0]?.date ?? now) - H : now - HISTORY);
+}
+
+function showError(text) {
+  $("error").textContent = text;
+  $("error").hidden = !text;
 }
 
 // Tunga beräkningar — bara när ny data kommit
@@ -152,25 +167,26 @@ function computeDerived(now) {
     pumpSync: tx.length ? end : null,
     basal: C.basalRatePoints(profile.basal, tx, start, end),
     iob: C.calculateIOB(tx, profile.dia, start, end),
-    cob: C.calculateCOB(tx, profile.carbsHr, 20, start, end),
+    cob: S.get("showCOB") ? C.calculateCOB(tx, S.cobRate(), S.cobDelay(), start, end) : [],
     forecast: C.ar2Forecast(state.entries),
   };
 }
 
 // MARK: - Function Section
 
-const toUnit = (mgdl) => (state.units === "mmol" ? mgdl / 18 : mgdl);
-const fmtBG = (mgdl) => (state.units === "mmol" ? (mgdl / 18).toFixed(1) : Math.round(mgdl).toString());
-const unitLabel = () => (state.units === "mmol" ? "mmol/L" : "mg/dL");
+const isMmol = () => S.get("useMMOL");
+const toUnit = (mgdl) => (isMmol() ? mgdl / 18 : mgdl);
+const fmtBG = (mgdl) => (isMmol() ? (mgdl / 18).toFixed(1) : Math.round(mgdl).toString());
+const unitLabel = () => (isMmol() ? "mmol/L" : "mg/dL");
 const fmtTime = (ms) => new Date(ms).toLocaleTimeString("sv-SE", { hour: "2-digit", minute: "2-digit" });
 const fmtDateTime = (ms) => new Date(ms).toLocaleString("sv-SE", { weekday: "short", hour: "2-digit", minute: "2-digit" });
 const ARROWS = { DoubleUp: "↑↑", SingleUp: "↑", FortyFiveUp: "↗", Flat: "→", FortyFiveDown: "↘", SingleDown: "↓", DoubleDown: "↓↓" };
 
 // Status jämförs mot det avrundade visade värdet (som appen) — "3,9" ska aldrig bli röd
 function bgStatus(mgdl) {
-  const shown = state.units === "mmol" ? Math.round((mgdl / 18) * 10) / 10 : mgdl;
-  if (shown < toUnit(state.lowMgdl)) return { key: "critical", label: "Lågt", icon: "▼" };
-  if (shown > toUnit(state.highMgdl)) return { key: "warning", label: "Högt", icon: "▲" };
+  const mmol = isMmol(), shown = mmol ? Math.round((mgdl / 18) * 10) / 10 : mgdl;
+  if (shown < (mmol ? S.get("low") : S.lowMgdl())) return { key: "critical", label: "Lågt", icon: "▼" };
+  if (shown > (mmol ? S.get("high") : S.highMgdl())) return { key: "warning", label: "Högt", icon: "▲" };
   return { key: "good", label: "I mål", icon: "●" };
 }
 
@@ -195,7 +211,7 @@ const lastValue = (points) => points.at(-1)?.[1] ?? null;
 function render() {
   renderTiles();
   renderChart();
-  if ($("table-view").open) renderTable();
+  if (currentView === "analysis" && $("table-view").open) renderTable();
 }
 
 function setLive(stateKey, text) {
@@ -203,36 +219,43 @@ function setLive(stateKey, text) {
   $("live-text").textContent = text;
 }
 
+// Aktuellt värde — samma avläsning överst i både Nu och Analys
+function renderReading() {
+  const [e, prev] = state.entries;
+  const st = e ? bgStatus(e.sgv) : null;
+  const delta = prev ? toUnit(e.sgv - prev.sgv) : null;
+  const deltaText = delta == null ? "" : (delta >= 0 ? "+" : "") + (isMmol() ? delta.toFixed(1) : Math.round(delta));
+  document.querySelectorAll(".hero").forEach((hero) => {
+    const el = (cls) => hero.querySelector(`.${cls}`);
+    el("hero-value").textContent = e ? fmtBG(e.sgv) : "–";
+    el("hero-value").dataset.status = st?.key ?? "";
+    el("hero-arrow").textContent = e ? ARROWS[e.direction] ?? "–" : "";
+    el("hero-unit").textContent = e ? unitLabel() : "";
+    el("pill").hidden = !e;
+    el("pill").dataset.status = st?.key ?? "";
+    el("pill").textContent = e ? `${st.icon} ${st.label}` : "";
+    el("meta").innerHTML = e ? `${deltaText ? `<b>${deltaText}</b> · ` : ""}${ago(e.date)} (${fmtTime(e.date)})` : "Ingen data";
+    el("meta").classList.toggle("is-stale", Boolean(e) && Date.now() - e.date > 8 * 60_000);
+  });
+}
+
 function renderTiles() {
-  const e = state.entries[0];
-  if (e) {
-    const st = bgStatus(e.sgv);
-    const prev = state.entries[1];
-    const delta = prev ? toUnit(e.sgv - prev.sgv) : null;
-    const deltaText = delta == null ? "" : (delta >= 0 ? "+" : "") + (state.units === "mmol" ? delta.toFixed(1) : Math.round(delta));
-    $("bg-value").textContent = fmtBG(e.sgv);
-    $("bg-value").dataset.status = st.key;
-    $("bg-arrow").textContent = ARROWS[e.direction] ?? "–";
-    $("bg-unit").textContent = unitLabel();
-    $("bg-status").dataset.status = st.key;
-    $("bg-status").textContent = `${st.icon} ${st.label}`;
-    $("bg-meta").innerHTML = `${deltaText ? `<b>${deltaText}</b> · ` : ""}${ago(e.date)} (${fmtTime(e.date)})`;
-    $("bg-meta").classList.toggle("is-stale", Date.now() - e.date > 8 * 60_000);
-  }
+  renderReading();
   const d = state.derived;
   const sync = d.pumpSync ? `pumpsynk ${ago(d.pumpSync)}` : "";
   // Gäller samma tidpunkt (senaste pumpsynk) — en gemensam rad under de tre värdena
   setValue("iob", lastValue(d.iob)?.toFixed(2), "E");
+  $("cob-metric").hidden = !S.get("showCOB");
   setValue("cob", lastValue(d.cob)?.toFixed(0), "g");
   setValue("basal", lastValue(d.basal)?.toFixed(2), "E/h");
   $("pump-sync").textContent = sync;
 
-  const tir = C.timeInRange(state.entries, state.lowMgdl, state.highMgdl);
-  setTile("tir", tir?.toFixed(0), "%", `${fmtBG(state.lowMgdl)}–${fmtBG(state.highMgdl)} ${unitLabel()}`);
+  const tir = C.timeInRange(state.entries, S.lowMgdl(), S.highMgdl());
+  setTile("tir", tir?.toFixed(0), "%", `${fmtBG(S.lowMgdl())}–${fmtBG(S.highMgdl())} ${unitLabel()}`);
   setBar("tir", tir == null ? 0 : tir / 100, tir == null ? null : tir >= 70 ? "good" : tir >= 50 ? "warning" : "critical");
 
-  setLifetimeTile("site", state.siteChange, SITE_DAYS);
-  setLifetimeTile("sensor", state.sensorStart, SENSOR_DAYS);
+  setLifetimeTile("site", state.siteChange, S.get("siteDays"));
+  setLifetimeTile("sensor", state.sensorStart, S.get("sensorDays"));
 }
 
 function setValue(id, value, unit) {
@@ -253,11 +276,11 @@ function setBar(id, fraction, status) {
 // Som klockans nål/sensor-staplar: förfluten tid räknas upp; sista dygnet blir stapeln röd
 // och värdet räknar ner timmar som återstår
 function setLifetimeTile(id, since, days) {
-  if (since == null) return setTile(id, null, "", "");
+  if (since == null) { setTile(id, null, "", ""); return setBar(id, 0, null); }
   const total = days * 24 * H, elapsed = Date.now() - since, remaining = total - elapsed;
   const isUrgent = remaining < 24 * H;
   const value = isUrgent ? `${Math.max(0, Math.floor(remaining / H))}h` : ageText(since, { long: true });
-  setTile(id, value, isUrgent ? "kvar" : "", `bytt ${fmtDateTime(since)} · ${days} dagar`);
+  setTile(id, value, isUrgent ? "kvar" : "", `bytt ${fmtDateTime(since)} · ${days} dygn`);
   setBar(id, elapsed / total, isUrgent ? "critical" : null);
 }
 
@@ -271,16 +294,90 @@ const CHART = { top: 34, height: 420 };
 const IS_TOUCH = matchMedia("(hover: none)").matches;
 const CHART_HEIGHT = CHART.top + 40 + CHART.height + 30; // + ev. legendrad + x-axeletiketter
 
-function renderChart() {
-  if (!state.entries.length) return;
-  const c = {
+// Färgerna läses från CSS vid varje rendering så att ljust/mörkt läge följer med
+const palette = () => ({
     text: cssVar("--text-secondary"), muted: cssVar("--text-muted"), grid: cssVar("--grid"), axis: cssVar("--axis"),
     surface: cssVar("--surface-1"), insulin: cssVar("--series-insulin"), carbs: cssVar("--series-carbs"), pumpBG: cssVar("--series-pumpbg"),
     basal: cssVar("--series-basal"), good: cssVar("--status-good"), warning: cssVar("--status-warning"),
-    critical: cssVar("--status-critical"), band: cssVar("--target-band"),
+    critical: cssVar("--status-critical"), band: cssVar("--target-band"), primary: cssVar("--text-primary"),
+});
+
+// Ritar grafen i den vy som visas
+function renderChart() {
+  const v = charts[currentView];
+  if (!v) return;
+  if (!v.chart) createChart(v);
+  v.chart.resize();
+  if (!state.entries.length) return v.chart.clear();
+  // Behåll användarens scrollposition; i live-läge följer fönstret nyaste värdet
+  const prev = v.chart.getOption()?.dataZoom?.[0];
+  const option = v.option();
+  const xMax = option.xAxis.max;
+  const zoom = v.isLive || !prev
+    ? { startValue: xMax - v.rangeHours * H, endValue: xMax }
+    : { startValue: prev.startValue, endValue: prev.endValue };
+  v.chart.setOption({
+    animation: false,
+    textStyle: { fontFamily: "system-ui, -apple-system, Segoe UI, sans-serif" },
+    // Hjul/trackpad zoomar inte (ändrade intervallet) — sidledes svep hanteras i onWheel
+    dataZoom: [{ type: "inside", filterMode: "none", zoomOnMouseWheel: false, moveOnMouseWheel: false, moveOnMouseMove: true, preventDefaultMouseMove: false, ...zoom }],
+    ...option,
+  }, { notMerge: true });
+}
+
+const timeAxis = (c, min, max) => ({
+  type: "time", min, max,
+  axisLine: { lineStyle: { color: c.axis } }, axisTick: { show: false },
+  splitLine: { show: true, lineStyle: { color: c.grid } },
+  axisLabel: { color: c.muted, hideOverlap: true, formatter: fmtTime },
+});
+
+const tooltip = (c, formatRow) => ({
+  trigger: "axis", triggerOn: IS_TOUCH ? "none" : "mousemove|click", axisPointer: { type: "line", lineStyle: { color: c.axis } },
+  backgroundColor: c.surface, borderColor: c.grid, textStyle: { color: c.primary, fontSize: 12 },
+  formatter: (ps) => [fmtDateTime(ps[0].value[0]), ...ps.map((p) => `${p.marker} ${p.seriesName}: <b>${formatRow(p)}</b>`)].join("<br>"),
+});
+const fmtShownBG = (v) => `${fmtBG(v * (isMmol() ? 18 : 1))} ${unitLabel()}`;
+
+// MARK: - Chart: Nu
+
+// Appens MiniChartSection: 1h bakåt + 30 min AR2-prognos synligt, 6h att scrolla i
+function nowOption() {
+  const c = palette();
+  const newest = state.entries[0].date;
+  const xMin = Math.min(Date.now(), newest) - 6 * H, xMax = newest + 30 * 60_000;
+  const recent = state.entries.filter((e) => e.date >= xMin).reverse();
+  const forecast = state.derived.forecast.map(([t, v]) => [t, toUnit(v)]);
+  const top = Math.max(...recent.map((e) => toUnit(e.sgv)), ...forecast.map((p) => p[1]));
+  const yMax = isMmol() ? Math.max(10, Math.ceil(top / 2) * 2) : Math.max(200, Math.ceil(top / 50) * 50);
+  const [low, high] = [toUnit(S.lowMgdl()), toUnit(S.highMgdl())];
+  return {
+    grid: { left: 36, right: 14, top: 14, bottom: 28 },
+    // Smal skärm: etikett varje kvart eller glesare
+    xAxis: { ...timeAxis(c, xMin, xMax), ...(charts.now.chart.getWidth() < 640 && { minInterval: 15 * 60_000, splitNumber: 4 }) },
+    // Bara målvärdena på axeln, som appen
+    yAxis: { type: "value", min: 0, max: yMax, splitLine: { show: false },
+      axisLabel: { color: c.muted, fontSize: 11, customValues: [low, high], formatter: (v) => (isMmol() ? v.toFixed(1) : Math.round(v)) } },
+    tooltip: tooltip(c, (p) => fmtShownBG(p.value[1])),
+    series: [
+      { name: "Glukos", type: "line", smooth: true, symbol: "circle", symbolSize: (_, p) => (p.dataIndex === recent.length - 1 ? 13 : 8),
+        showAllSymbol: true, lineStyle: { width: 1.5, color: c.axis }, z: 3,
+        data: recent.map((e) => ({ value: [e.date, toUnit(e.sgv)], itemStyle: { color: c[bgStatus(e.sgv).key] } })),
+        markArea: { silent: true, itemStyle: { color: c.band }, data: [[{ yAxis: low }, { yAxis: high }]] },
+        markLine: { silent: true, symbol: "none", label: { show: false }, data: [
+          { yAxis: low, lineStyle: { color: c.critical, opacity: 0.5, type: "dashed" } },
+          { yAxis: high, lineStyle: { color: c.warning, opacity: 0.7, type: "dashed" } }] } },
+      { name: "Prognos", type: "scatter", symbolSize: 6, color: c.muted, z: 2, data: forecast },
+    ],
   };
+}
+
+// MARK: - Chart: Analys
+
+function analysisOption() {
+  const c = palette();
   const { derived: d } = state;
-  const xMax = state.entries[0].date + 30 * 60_000; // plats för prognosen
+  const xMax = state.entries[0].date + 10 * 60_000; // lite luft efter sista värdet
   const xMin = Date.now() - HISTORY;
   const bgMax = Math.max(...state.entries.map((e) => toUnit(e.sgv)));
   const statusColor = (mgdl) => c[bgStatus(mgdl).key];
@@ -294,7 +391,7 @@ function renderChart() {
   const maxOf = (pts) => pts.reduce((m, p) => Math.max(m, p[1]), 0);
 
   // Glukosaxeln och insulinlinjen (appens insulinAlignY)
-  const isMmol = state.units === "mmol";
+  const isMmol = S.get("useMMOL");
   const yMin = 0; // som appen — ger insulinbandet 0..4 mmol/L full höjd
   const yMax = isMmol ? Math.max(14, Math.ceil(bgMax / 2) * 2) : Math.max(250, Math.ceil(bgMax / 50) * 50);
   const alignY = isMmol ? 4 : 72;
@@ -305,19 +402,13 @@ function renderChart() {
   const insulinAxisMax = insulinMax * (yMax - yMin) / (alignY - yMin);
   const carbsAxisMin = -carbsMax * (alignY - yMin) / (yMax - alignY);
   // Smal skärm: teckenförklaringen på egen rad under rubriken
-  const isNarrow = chart.getWidth() < 640;
+  const isNarrow = charts.analysis.chart.getWidth() < 640;
   const gridTop = isNarrow ? CHART.top + 40 : CHART.top; // legenden kan bli två rader
   // Etiketter bara på halva och max (appens insulinAxisValues/carbsAxisValues)
   const bandAxis = (min, max, top, color, unit) => ({
     type: "value", position: "left", min, max, splitLine: { show: false }, axisLine: { show: false }, axisTick: { show: false },
     axisLabel: { color, fontSize: 10, customValues: [top / 2, top], formatter: (v) => `${+v.toFixed(1)} ${unit}` },
   });
-
-  // Behåll användarens scrollposition; i live-läge följer fönstret nyaste värdet
-  const prev = chart.getOption()?.dataZoom?.[0];
-  const zoom = view.isLive || !prev
-    ? { startValue: xMax - view.rangeHours * H - 30 * 60_000, endValue: xMax }
-    : { startValue: prev.startValue, endValue: prev.endValue };
 
   const line = (name, data, color, yAxisIndex, extra = {}) => ({
     name, type: "line", data, yAxisIndex, showSymbol: false, color, z: 1,
@@ -330,25 +421,18 @@ function renderChart() {
     itemStyle: { borderRadius: [4, 4, 0, 0] }, ...extra,
   });
 
-  chart.setOption({
-    animation: false,
-    textStyle: { fontFamily: "system-ui, -apple-system, Segoe UI, sans-serif" },
+  const isCOBShown = S.get("showCOB");
+  return {
     title: { text: `Glukos (${unitLabel()})`, left: 4, top: 4, textStyle: { fontSize: 12, fontWeight: 500, color: c.text } },
     legend: {
-      data: ["Aktivt insulin", "Bolus", "Basal", "Kolhydrater kvar", "Måltid", "Pump-BG"], top: isNarrow ? 24 : 4,
+      data: ["Aktivt insulin", "Bolus", "Basal", ...(isCOBShown ? ["Kolhydrater kvar"] : []), "Måltid", "Pump-BG"], top: isNarrow ? 24 : 4,
       ...(isNarrow ? { left: 0 } : { right: 8 }),
       itemWidth: isNarrow ? 10 : 12, itemHeight: 8, itemGap: isNarrow ? 8 : 12, textStyle: { color: c.text, fontSize: isNarrow ? 10 : 11 },
     },
     // Smal skärm: snäva marginaler — axeletiketterna är korta ("76 g", "2.5 E", "16")
     grid: isNarrow ? { left: 32, right: 22, top: gridTop, height: CHART.height }
                    : { left: 44, right: 40, top: gridTop, height: CHART.height },
-    xAxis: {
-      type: "time", min: xMin, max: xMax,
-      axisLine: { lineStyle: { color: c.axis } }, axisTick: { show: false },
-      splitLine: { show: true, lineStyle: { color: c.grid } },
-      axisLabel: { color: c.muted, hideOverlap: true,
-        formatter: (v) => new Date(v).toLocaleTimeString("sv-SE", { hour: "2-digit", minute: "2-digit" }) },
-    },
+    xAxis: timeAxis(c, xMin, xMax),
     yAxis: [
       // Glukos — från 0 som appen, steg om 2 mmol
       { type: "value", position: "right", min: yMin, max: yMax, ...(isMmol && { interval: 2 }),
@@ -356,49 +440,32 @@ function renderChart() {
       bandAxis(0, insulinAxisMax, insulinMax, c.insulin, "E"),
       bandAxis(carbsAxisMin, carbsMax, carbsMax, c.carbs, "g"),
     ],
-    tooltip: {
-      trigger: "axis", triggerOn: IS_TOUCH ? "none" : "mousemove|click", axisPointer: { type: "line", lineStyle: { color: c.axis } }, backgroundColor: c.surface, borderColor: c.grid,
-      textStyle: { color: cssVar("--text-primary"), fontSize: 12 },
-      formatter: (ps) => {
-        const t = fmtDateTime(ps[0].value[0]);
-        const rows = ps.map((p) => {
-          const v = p.value[1];
-          const val = ["Glukos", "Prognos", "Pump-BG"].includes(p.seriesName) ? `${fmtBG(v * (state.units === "mmol" ? 18 : 1))} ${unitLabel()}`
-            : p.seriesName === "Basal" ? `${v.toFixed(2)} E/h`
-            : /insulin|Bolus/.test(p.seriesName) ? `${v.toFixed(2)} E` : `${Math.round(v)} g`;
-          return `${p.marker} ${p.seriesName}: <b>${val}</b>`;
-        });
-        return [t, ...rows].join("<br>");
-      },
-    },
-    dataZoom: [
-      // Hjul/trackpad zoomar inte (ändrade intervallet) — sidledes svep hanteras i onWheel
-      { type: "inside", filterMode: "none", zoomOnMouseWheel: false, moveOnMouseWheel: false, moveOnMouseMove: true, preventDefaultMouseMove: false, ...zoom },
-    ],
+    tooltip: tooltip(c, ({ seriesName: name, value: [, v] }) =>
+      ["Glukos", "Pump-BG"].includes(name) ? fmtShownBG(v)
+        : name === "Basal" ? `${v.toFixed(2)} E/h`
+        : /insulin|Bolus/.test(name) ? `${v.toFixed(2)} E` : `${Math.round(v)} g`),
     series: [
       // Band först (z: 1) så att glukospunkterna ritas ovanpå
       line("Basal", d.basal, c.basal, 1, { step: "start", lineStyle: { width: 1.5 }, areaStyle: { opacity: 0.22 } }),
       line("Aktivt insulin", d.iob, c.insulin, 1, { areaStyle: { opacity: 0.08 } }),
       bars("Bolus", bolus, c.insulin, 1, { z: 2, labelLayout: { hideOverlap: true }, // z 2: etiketten över IOB-linjen
         label: { show: true, position: "top", color: c.insulin, fontSize: 10, ...chip, formatter: (p) => p.value[1].toFixed(2) } }),
-      line("Kolhydrater kvar", d.cob, c.carbs, 2, { lineStyle: { width: 1.5, type: [4, 3] }, areaStyle: { opacity: 0.08 } }),
+      ...(isCOBShown ? [line("Kolhydrater kvar", d.cob, c.carbs, 2, { lineStyle: { width: 1.5, type: [4, 3] }, areaStyle: { opacity: 0.08 } })] : []),
       // Få måltider per dygn — direktetikett med gram är lagom selektivt
       bars("Måltid", carbs, c.carbs, 2, { labelLayout: { hideOverlap: true },
         label: { show: true, position: "top", color: c.text, fontSize: 10, formatter: (p) => `${Math.round(p.value[1])} g` } }),
       {
         name: "Glukos", type: "scatter", yAxisIndex: 0, symbolSize: 6, z: 3,
         data: [...state.entries].reverse().map((e) => ({ value: [e.date, toUnit(e.sgv)], itemStyle: { color: statusColor(e.sgv) } })),
-        markArea: { silent: true, itemStyle: { color: c.band }, data: [[{ yAxis: toUnit(state.lowMgdl) }, { yAxis: toUnit(state.highMgdl) }]] },
+        markArea: { silent: true, itemStyle: { color: c.band }, data: [[{ yAxis: toUnit(S.lowMgdl()) }, { yAxis: toUnit(S.highMgdl()) }]] },
       },
       // Lila romb med värdet ovanför — formen skiljer den från CGM-punkterna
       { name: "Pump-BG", type: "scatter", yAxisIndex: 0, symbol: "diamond", symbolSize: 10, color: c.pumpBG, z: 4,
         itemStyle: { borderColor: c.surface, borderWidth: 1.5 }, data: pumpBG,
         labelLayout: { hideOverlap: true },
         label: { show: true, position: "right", distance: 4, color: c.pumpBG, fontSize: 10, ...chip, formatter: (p) => fmtBG(p.value[1] * (isMmol ? 18 : 1)) } },
-      { name: "Prognos", type: "scatter", yAxisIndex: 0, symbolSize: 4, color: c.muted, z: 3,
-        data: d.forecast.map(([t, v]) => [t, toUnit(v)]) },
     ],
-  }, { notMerge: true });
+  };
 }
 
 // MARK: - Table view
@@ -422,7 +489,7 @@ function renderTable() {
 // hjul lämnas åt sidan så att sidan fortfarande går att scrolla över grafen.
 // Körs i capture-fasen och stoppar ALLTID spridningen — ECharts egen hjulhanterare blockerar
 // annars sidans scroll även med zoom avstängd. Vertikalt: ingen preventDefault → sidan scrollar.
-function onWheel(ev) {
+function onWheel(ev, chart) {
   ev.stopPropagation();
   const dx = ev.shiftKey && !ev.deltaX ? ev.deltaY : ev.deltaX;
   if (Math.abs(dx) <= Math.abs(ev.shiftKey ? 0 : ev.deltaY)) return;
@@ -437,8 +504,7 @@ function onWheel(ev) {
 
 // Tryck utan att röra fingret (< 10 px) visar tooltip där man tryckte; all rörelse,
 // avbruten gest (webbläsaren tog över för scroll) eller sidscroll döljer den.
-function setupTouchTooltip() {
-  const el = $("chart");
+function setupTouchTooltip(el, chart) {
   let start = null;
   const hide = () => chart.dispatchAction({ type: "hideTip" });
   el.addEventListener("pointerdown", (ev) => {
@@ -459,62 +525,89 @@ function setupTouchTooltip() {
   window.addEventListener("scroll", hide, { passive: true });
 }
 
+function createChart(v) {
+  const el = $(v.id);
+  if (v === charts.analysis) el.style.height = `${CHART_HEIGHT}px`;
+  const chart = (v.chart = echarts.init(el, null, { renderer: "canvas" }));
+  el.addEventListener("wheel", (ev) => onWheel(ev, chart), { passive: false, capture: true });
+  if (IS_TOUCH) setupTouchTooltip(el, chart);
+  // Scrollar man bort från nyaste värdet slutar fönstret följa med; tillbaka till slutet = live igen
+  chart.on("datazoom", () => {
+    const { dataZoom: [z], xAxis: [axis] } = chart.getOption();
+    v.isLive = z.endValue >= axis.max - 2 * 60_000;
+  });
+}
+
 function setRange(hours) {
-  view.rangeHours = hours;
-  view.isLive = true;
+  Object.assign(charts.analysis, { rangeHours: hours, isLive: true });
   document.querySelectorAll("#ranges button").forEach((b) => b.setAttribute("aria-pressed", String(+b.dataset.h === hours)));
   renderChart();
 }
 
-function start() {
-  $("settings").hidden = true;
-  $("main").hidden = false;
-  $("chart").style.height = `${CHART_HEIGHT}px`;
-  // Lyssnare kopplas bara när grafen skapas — start() körs igen vid varje ny inställning
-  if (!chart) {
-    chart = echarts.init($("chart"), null, { renderer: "canvas" });
-    $("chart").addEventListener("wheel", onWheel, { passive: false, capture: true });
-    // Scrollar man bort från nyaste värdet slutar fönstret följa med; tillbaka till slutet = live igen
-    if (IS_TOUCH) setupTouchTooltip();
-    chart.on("datazoom", () => {
-      const z = chart.getOption().dataZoom[0], xMax = chart.getOption().xAxis[0].max;
-      view.isLive = z.endValue >= xMax - 2 * 60_000;
-    });
+// Vyn ligger i adressen (#nu/#analys/#installningar) — bakåtknapp och omladdning fungerar
+function showView() {
+  const name = S.isConfigured() ? VIEWS[location.hash] ?? "now" : "settings";
+  const isSwitch = name !== currentView;
+  currentView = name;
+  for (const [hash, view] of Object.entries(VIEWS)) {
+    $(`view-${view}`).hidden = view !== name;
+    const link = document.querySelector(`nav a[href="${hash}"]`);
+    view === name ? link.setAttribute("aria-current", "page") : link.removeAttribute("aria-current");
   }
-  chart.resize();
+  if (isSwitch) window.scrollTo(0, 0);
+  render();
+}
+
+// Ny källa eller nya uppgifter → börja om från tom historik
+function restart() {
+  generation++;
+  Object.assign(state, {
+    entries: [], treatments: [], sensorStart: null, siteChange: null,
+    isEntriesLoaded: false, isTreatmentsLoaded: false, lastEntryDate: null,
+    derived: { basal: [], iob: [], cob: [], forecast: [], pumpSync: null },
+  });
+  showError("");
+  start();
+}
+
+function start() {
   clearInterval(pollTimer);
+  showView();
+  if (!S.isConfigured()) return setLive("idle", "");
   poll();
   pollTimer = setInterval(poll, POLL_MS);
 }
 
-function showSettings() {
-  $("main").hidden = true;
-  $("settings").hidden = false;
-  $("cfg-url").value = config?.url ?? "";
-  $("cfg-token").value = config?.token ?? "";
+// En inställning ändrades — räkna om det som påverkas och rita om
+function onSettingChange(key) {
+  if (/cob/i.test(key) && state.isTreatmentsLoaded) computeDerived(Date.now());
+  if (key.startsWith("alarm")) {
+    if (key === "alarmOn" && S.get("alarmOn")) requestPermission();
+    checkAlarm(state.entries);
+  }
+  render();
 }
 
-$("ranges").innerHTML = RANGES.map((h) => `<button type="button" data-h="${h}" aria-pressed="${h === view.rangeHours}">${h}h</button>`).join("");
+async function testNightscout(config) {
+  if (!/^https:\/\//.test(config.url)) throw new Error("Adressen måste börja med https://");
+  await api("/api/v1/entries.json", { count: 1 }, config).catch((err) => {
+    throw new Error(/40[13]/.test(err.message) ? "Nightscout nekade åtkomst — kontrollera token" : `Kunde inte ansluta (${err.message})`);
+  });
+}
+
+$("ranges").innerHTML = RANGES.map((h) => `<button type="button" data-h="${h}" aria-pressed="${h === charts.analysis.rangeHours}">${h}h</button>`).join("");
 $("ranges").addEventListener("click", (ev) => ev.target.dataset.h && setRange(+ev.target.dataset.h));
 $("table-view").addEventListener("toggle", () => $("table-view").open && renderTable());
-$("open-settings").addEventListener("click", showSettings);
-$("settings").addEventListener("submit", (ev) => {
-  ev.preventDefault();
-  const url = $("cfg-url").value.trim();
-  if (!/^https:\/\//.test(url)) { $("cfg-error").textContent = "Adressen måste börja med https://"; return; }
-  // Ny server/token → börja om från tom historik
-  Object.assign(state, { entries: [], treatments: [], isEntriesLoaded: false, isTreatmentsLoaded: false, lastEntryDate: null });
-  config = { url, token: $("cfg-token").value.trim() };
-  saveConfig(config);
-  start();
-});
-$("forget").addEventListener("click", () => { saveConfig(null); config = null; showSettings(); });
-window.addEventListener("resize", () => chart?.resize());
+window.addEventListener("hashchange", showView);
+window.addEventListener("resize", renderChart);
 // Ljust/mörkt läge byts → färgerna läses om från CSS
-matchMedia("(prefers-color-scheme: dark)").addEventListener("change", () => renderChart());
-setInterval(renderTiles, 30_000); // "x min sedan" räknas upp mellan pollningarna
+matchMedia("(prefers-color-scheme: dark)").addEventListener("change", renderChart);
+// "x min sedan" räknas upp och påminnelser kontrolleras mellan hämtningarna
+setInterval(() => { renderTiles(); checkReminders(state); }, 30_000);
 
-// Service worker krävs för "Installera app" i Chrome på Android (cachar inget, se sw.js)
+// Service worker krävs för "Installera app" och notiser i Chrome på Android (cachar inget, se sw.js)
 if ("serviceWorker" in navigator) navigator.serviceWorker.register("sw.js").catch((err) => console.error(err));
 
-config ? start() : showSettings();
+setupAlarms();
+S.setupSettings({ onChange: onSettingChange, onConnect: restart, testNightscout, testDexcom: (c) => Dexcom.login(c.dexUser, c.dexPass) });
+start();

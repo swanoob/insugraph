@@ -153,3 +153,28 @@ export function timeInRange(entries, lowMgdl, highMgdl, now = Date.now()) {
   if (!recent.length) return null;
   return (recent.filter((e) => e.sgv >= lowMgdl && e.sgv <= highMgdl).length / recent.length) * 100;
 }
+
+// MARK: - Alarm & reminders
+
+// Appens AlarmManager.checkRisingHigh. "off" = inte ihållande högt (larmet nollställs),
+// "falling" = högt men på väg ned (inget larm, men tillfället pågår), "alarm" = larma.
+export function risingHighState(entries, limitMgdl, minutes, now = Date.now()) {
+  const recent = entries.filter((e) => e.date >= now - minutes * MIN);
+  if (!recent.length || !recent.every((e) => e.sgv >= limitMgdl)) return "off";
+  // Trendpilen missar svaga nedgångar — jämför därför alltid de två senaste värdena också
+  const isFalling = ["FortyFiveDown", "SingleDown", "DoubleDown"].includes(entries[0].direction)
+    || (entries.length > 1 && entries[0].sgv < entries[1].sgv);
+  return isFalling ? "falling" : "alarm";
+}
+
+// Första gången varje klockslag ("HH:MM") infaller i det sista dygnet före utgång
+export function reminderTimes(since, days, clocks) {
+  const windowStart = since + (days - 1) * 24 * 3600_000;
+  return clocks.map((clock) => {
+    const [h, m] = clock.split(":").map(Number);
+    const at = new Date(windowStart);
+    at.setHours(h, m, 0, 0);
+    if (at < windowStart) at.setDate(at.getDate() + 1);
+    return at.getTime();
+  });
+}
