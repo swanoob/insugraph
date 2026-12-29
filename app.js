@@ -374,6 +374,7 @@ function nowOption() {
 
 // MARK: - Chart: Analys
 
+const IOB_NAME = "Aktivt insulin (inkl. basal)";
 const LINE_ICON = "path://M0 0h14v2h-14z", DASH_ICON = "path://M0 0h6v2h-6zM8 0h6v2h-6z";
 
 function analysisOption() {
@@ -428,7 +429,7 @@ function analysisOption() {
     title: { text: `Glukos (${unitLabel()})`, left: 4, top: 4, textStyle: { fontSize: 12, fontWeight: 500, color: c.text } },
     legend: {
       // Symbolen ser ut som det som ritas: streck för linjer, ruta för staplar, romb för pump-BG
-      data: [{ name: "Aktivt insulin", icon: LINE_ICON }, "Bolus", { name: "Basal", icon: LINE_ICON },
+      data: [{ name: IOB_NAME, icon: LINE_ICON }, "Bolus", { name: "Basal", icon: LINE_ICON },
         ...(isCOBShown ? [{ name: "Kolhydrater kvar", icon: DASH_ICON }] : []), "Måltid", "Pump-BG"],
       top: isNarrow ? 24 : 4,
       ...(isNarrow ? { left: 0 } : { right: 8 }),
@@ -452,7 +453,7 @@ function analysisOption() {
     series: [
       // Band först (z: 1) så att glukospunkterna ritas ovanpå
       line("Basal", d.basal, c.basal, 1, { step: "start", lineStyle: { width: 1.5 } }),
-      line("Aktivt insulin", d.iob, c.insulin, 1),
+      line(IOB_NAME, d.iob, c.insulin, 1),
       bars("Bolus", bolus, c.insulin, 1, { z: 2, labelLayout: { hideOverlap: true }, // z 2: etiketten över IOB-linjen
         label: { show: true, position: "top", color: c.insulin, fontSize: 10, ...chip, formatter: (p) => p.value[1].toFixed(2) } }),
       ...(isCOBShown ? [line("Kolhydrater kvar", d.cob, c.carbs, 2, { lineStyle: { width: 1.5, type: [4, 3] } })] : []),
