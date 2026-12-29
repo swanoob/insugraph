@@ -412,7 +412,7 @@ function analysisOption() {
 
   const line = (name, data, color, yAxisIndex, extra = {}) => ({
     name, type: "line", data, yAxisIndex, showSymbol: false, color, z: 1,
-    lineStyle: { width: 2 }, areaStyle: { opacity: 0.12 }, ...extra,
+    lineStyle: { width: 2 }, ...extra,
   });
   const bars = (name, data, color, yAxisIndex, extra = {}) => ({
     // barGap -100%: staplar från olika serier på samma tid hamnar på exakt sin tidpunkt
@@ -446,11 +446,11 @@ function analysisOption() {
         : /insulin|Bolus/.test(name) ? `${v.toFixed(2)} E` : `${Math.round(v)} g`),
     series: [
       // Band först (z: 1) så att glukospunkterna ritas ovanpå
-      line("Basal", d.basal, c.basal, 1, { step: "start", lineStyle: { width: 1.5 }, areaStyle: { opacity: 0.22 } }),
-      line("Aktivt insulin", d.iob, c.insulin, 1, { areaStyle: { opacity: 0.08 } }),
+      line("Basal", d.basal, c.basal, 1, { step: "start", lineStyle: { width: 1.5 } }),
+      line("Aktivt insulin", d.iob, c.insulin, 1),
       bars("Bolus", bolus, c.insulin, 1, { z: 2, labelLayout: { hideOverlap: true }, // z 2: etiketten över IOB-linjen
         label: { show: true, position: "top", color: c.insulin, fontSize: 10, ...chip, formatter: (p) => p.value[1].toFixed(2) } }),
-      ...(isCOBShown ? [line("Kolhydrater kvar", d.cob, c.carbs, 2, { lineStyle: { width: 1.5, type: [4, 3] }, areaStyle: { opacity: 0.08 } })] : []),
+      ...(isCOBShown ? [line("Kolhydrater kvar", d.cob, c.carbs, 2, { lineStyle: { width: 1.5, type: [4, 3] } })] : []),
       // Få måltider per dygn — direktetikett med gram är lagom selektivt
       bars("Måltid", carbs, c.carbs, 2, { labelLayout: { hideOverlap: true },
         label: { show: true, position: "top", color: c.text, fontSize: 10, formatter: (p) => `${Math.round(p.value[1])} g` } }),
